@@ -1,3 +1,4 @@
 smoke_tests:
   - { path: /health, expect: "ok" }
   - { path: /, expect: "main app" }
+  - { path: /service, expect: "service app" }
