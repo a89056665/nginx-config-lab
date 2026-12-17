@@ -1,0 +1,102 @@
+- name: Безопасное применение конфигурации Nginx
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    root: /opt/nginx-lab
+    repo: "{{ playbook_dir }}/.."
+    compose: "docker compose -f {{ root }}/docker-compose.yml"
+    live: "{{ root }}/conf.d/default.conf"
+  vars_files:
+    - smoke.yml
+
+  tasks:
+    - name: Создать папку конфигов
+      ansible.builtin.file:
+        path: "{{ root }}/conf.d"
+        state: directory
+        mode: "0755"
+      tags: validate
+
+    - name: Скопировать docker-compose.yml
+      ansible.builtin.copy:
+        src: "{{ repo }}/docker-compose.yml"
+        dest: "{{ root }}/docker-compose.yml"
+        mode: "0644"
+      tags: validate
+
+    - name: Запустить приложения
+      ansible.builtin.command: "{{ compose }} up -d app service"
+      register: apps
+      changed_when: "'Started' in apps.stderr"
+      tags: validate
+
+    - name: Проверить новый конфиг во временном контейнере
+      ansible.builtin.command: >-
+        docker run --rm --network nginx-lab
+        -v {{ repo }}/nginx/conf.d:/etc/nginx/conf.d:ro
+        nginx:1.28-alpine nginx -t
+      changed_when: false
+      tags: validate
+
+    - name: Применить конфиг с откатом при ошибке
+      block:
+        - name: Установить новый конфиг (старый сохраняется)
+          ansible.builtin.copy:
+            src: "{{ repo }}/nginx/conf.d/default.conf"
+            dest: "{{ live }}"
+            mode: "0644"
+            backup: true
+          register: deploy
+
+        - name: Запустить Nginx, если не запущен
+          ansible.builtin.command: "{{ compose }} up -d nginx"
+          register: web
+          changed_when: "'Started' in web.stderr"
+
+        - name: Перечитать конфиг
+          ansible.builtin.command: "{{ compose }} exec -T nginx nginx -s reload"
+          when: deploy is changed
+
+        - name: Подождать применения
+          ansible.builtin.pause:
+            seconds: 3
+
+        - name: Проверить адреса
+          ansible.builtin.uri:
+            url: "http://localhost:8081{{ item.path }}"
+            return_content: true
+          register: check
+          until: check.status == 200 and item.expect in check.content | default('')
+          retries: 5
+          delay: 2
+          loop: "{{ smoke_tests }}"
+
+      rescue:
+        - name: Вернуть предыдущий конфиг
+          ansible.builtin.copy:
+            src: "{{ deploy.backup_file }}"
+            dest: "{{ live }}"
+            remote_src: true
+            mode: "0644"
+          when: deploy.backup_file is defined
+
+        - name: Перечитать восстановленный конфиг
+          ansible.builtin.command: "{{ compose }} exec -T nginx nginx -s reload"
+          when: deploy.backup_file is defined
+
+        - name: Пометить сборку неуспешной
+          ansible.builtin.fail:
+            msg: "Проверка не пройдена. Если была предыдущая версия, она восстановлена."
+
+    - name: Найти резервные копии
+      ansible.builtin.find:
+        paths: "{{ root }}/conf.d"
+        patterns: "default.conf.*~"
+      register: backups
+
+    - name: Оставить только 5 последних копий
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ (backups.files | sort(attribute='mtime', reverse=true))[5:] }}"

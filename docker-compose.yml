@@ -1,0 +1,25 @@
+name: nginx-lab
+
+services:
+  app:
+    image: hashicorp/http-echo:1.0
+    command: ["-text=main app"]
+    restart: unless-stopped
+
+  service:
+    image: hashicorp/http-echo:1.0
+    command: ["-text=service app"]
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.28-alpine
+    ports:
+      - "8081:80"
+    volumes:
+      - ./conf.d:/etc/nginx/conf.d:ro
+    restart: unless-stopped
+
+networks:
+  default:
+    name: nginx-lab
+
